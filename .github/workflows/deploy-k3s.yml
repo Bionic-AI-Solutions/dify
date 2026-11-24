@@ -1,0 +1,96 @@
+name: deploy-k3s
+
+# Merge to main deploys upstream-built images to the k3s cluster.
+#
+# Image source (Option B, lean): we do NOT build our own images. Upstream
+# langgenius publishes langgenius/dify-api:<full-commit-sha> and
+# langgenius/dify-web:<full-commit-sha> to Docker Hub for every merge commit
+# on its main branch. Because our fork's main tracks upstream main, the SHA
+# of the commit that triggered this workflow is also an upstream commit, so
+# the tag exists and the deploy patches the deployments to it.
+# CAVEAT: a fork-only merge commit (a commit upstream never built) will fail
+# the tag check below with a clear error. That is intentional; the fixes are:
+#  - sync upstream with fast-forward only (git merge --ff-only upstream/main),
+#    so fork main always points at an upstream-built commit; or
+#  - run this workflow manually (workflow_dispatch) and pass the upstream
+#    commit SHA to deploy; or
+#  - add our own image-build job (Option A) once the fork carries custom commits.
+on:
+  push:
+    branches: [main]
+  # Escape hatch for Option B: deploy a specific upstream commit SHA (e.g. after
+  # syncing upstream with a merge commit, whose own SHA upstream never built).
+  workflow_dispatch:
+    inputs:
+      image_sha:
+        description: Full 40-char upstream commit SHA to deploy (defaults to the commit this was run from)
+        required: false
+        default: ''
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: k3s-bionic
+    timeout-minutes: 15
+    concurrency:
+      group: dify-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Resolve image SHA
+        id: sha
+        env:
+          INPUT_SHA: ${{ github.event.inputs.image_sha }}
+        run: |
+          set -euo pipefail
+          echo "sha=${INPUT_SHA:-${GITHUB_SHA}}" >> "$GITHUB_OUTPUT"
+      - name: Verify upstream images exist for this commit
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for repo in dify-api dify-web; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" \
+              "https://hub.docker.com/v2/repositories/langgenius/${repo}/tags/${SHA}")
+            if [ "$code" != "200" ]; then
+              echo "::error::langgenius/${repo}:${SHA} not on Docker Hub (HTTP ${code}). This commit was not built by upstream (fork-only merge?). Deploy is skipped; see Option B caveat in this workflow's header."
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - name: Install kubectl (runner container has none)
+        run: |
+          set -euo pipefail
+          if ! command -v kubectl >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            arch=$(uname -m); case "$arch" in x86_64) arch=amd64;; aarch64) arch=arm64;; esac
+            curl -fsSL "https://dl.k8s.io/release/v1.33.4/bin/linux/${arch}/kubectl" -o "$HOME/.local/bin/kubectl"
+            chmod +x "$HOME/.local/bin/kubectl"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build in-cluster kubeconfig
+        run: |
+          set -euo pipefail
+          # The SA token is projected into the runner pod; wait briefly for it.
+          for i in $(seq 1 10); do [ -f /var/run/secrets/kubernetes.io/serviceaccount/token ] && break; sleep 1; done
+          kubectl config set-cluster kubernetes --server=https://kubernetes.default.svc --certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          kubectl config set-credentials sa --token="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+          kubectl config set-context default --cluster=kubernetes --user=sa
+          kubectl config use-context default
+      - name: Patch deployments to this commit
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          kubectl -n bionic-platform set image deployment/dify-api          dify-api=langgenius/dify-api:${SHA}
+          kubectl -n bionic-platform set image deployment/dify-web          dify-web=langgenius/dify-web:${SHA}
+          kubectl -n bionic-platform set image deployment/dify-worker       dify-worker=langgenius/dify-api:${SHA}
+          kubectl -n bionic-platform set image deployment/dify-worker-beat  dify-worker-beat=langgenius/dify-api:${SHA}
+      - name: Wait for rollouts
+        run: |
+          set -euo pipefail
+          # api + web are the critical pair; worker/beat share the api image.
+          kubectl -n bionic-platform rollout status deployment/dify-api --timeout=300s
+          kubectl -n bionic-platform rollout status deployment/dify-web --timeout=300s
+          kubectl -n bionic-platform rollout status deployment/dify-worker --timeout=300s
+          kubectl -n bionic-platform rollout status deployment/dify-worker-beat --timeout=300s
